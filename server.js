@@ -353,7 +353,7 @@ wss.on('connection', ws => {
       if (m.t === 'join') return onJoin(ws, m);
       if (!p) return;
       if (m.t === 'state') {
-        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = [num(m.s[0]), num(m.s[1]), num(m.s[2]), num(m.s[3])]; p.room.dirty = true; }
+        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = m.s.slice(0, 10).map(num); p.room.dirty = true; }
       } else if (m.t === 'leave') {
         removePlayer(p);
       } else if (m.t.startsWith('npc_') || m.t === 'world') {
