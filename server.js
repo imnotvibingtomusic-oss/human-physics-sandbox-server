@@ -152,6 +152,30 @@ function handleVehPoses(p, buf) {
   broadcastBin(room, ok.length === count ? buf : Buffer.concat([Buffer.from([3, 0, ok.length & 255, ok.length >> 8]), ...ok]), p);
 }
 
+/* ---------------------------------- Stage 31: hit validation ---------------------------------- */
+const WIDS = ['pistol', 'revolver', 'smg', 'rifle', 'shotgun', 'sniper', 'bat', 'knife', 'crowbar'];
+const HIT_CAP = [24, 12, 40, 33, 40, 8, 6, 9, 6];   // max player hits per second, per weapon
+const PARTS = /^(head|torso|pelvis|(uarm|farm|thigh|shin)[LR])$/;
+const vec = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+function vetHit(p, n, m) {
+  const w = m.w != null ? m.w : WIDS.indexOf(m.wo && m.wo.id);   // client-supplied damage tables are never forwarded
+  if (!Number.isInteger(w) || w < 0 || w >= WIDS.length || typeof m.pn !== 'string' || !PARTS.test(m.pn) || !vec(m.pt) || !vec(m.d)) return null;
+  const now = Date.now();
+  if (n.pose && Math.hypot(m.pt[0] - n.pose.readFloatLE(8), m.pt[1] - n.pose.readFloatLE(12), m.pt[2] - n.pose.readFloatLE(16)) > 4) return null;
+  if (m.c && (w > 5 || !p.used || !(now - p.used[w] < 30000))) return null;      // a gun the shooter has not held
+  if (!p.win || now - p.win.at >= 1000) p.win = { at: now, n: {}, seen: new Map() };
+  const k = m.c ? w : 'npc';
+  p.win.n[k] = (p.win.n[k] || 0) + 1;
+  if (p.win.n[k] > (m.c ? HIT_CAP[w] : 90)) return null;
+  if (w !== 4) {                                                    // duplicate damage events (pellets excepted)
+    const key = n.id + m.pn + k;
+    if (now - p.win.seen.get(key) < 40) return null;
+    p.win.seen.set(key, now);
+  }
+  return { t: 'npc_hit', id: n.id, pn: m.pn, pt: m.pt, d: m.d, w, c: m.c ? 1 : 0, from: p.id,
+    e: Math.min(1, Math.max(.25, num(m.e) || 1)), ds: Math.min(125, Math.max(0, num(m.ds))), x: vec(m.x) ? m.x : null };
+}
+
 /* ---------------------------------- late joiners ---------------------------------- */
 const vehDesc = q => ({ id: q.id, key: q.key, owner: q.owner, type: q.type, paint: q.paint, pos: q.pos, yaw: q.yaw, meta: q.meta, fx: q.fx });
 function sendVehs(p) {
@@ -308,7 +332,8 @@ function onNpc(p, m) {
       const n = room.npcs.get(m.id);
       if (!n || n.owner === p.id) return;
       const o = room.players.get(n.owner);
-      if (o && o.on) js(o.ws, Object.assign({}, m, { from: p.id }));
+      const out = m.t === 'npc_hit' ? vetHit(p, n, m) : Object.assign({}, m, { from: p.id });
+      if (out && o && o.on) js(o.ws, out);
       break;
     }
     case 'npc_fx': {
@@ -475,7 +500,7 @@ wss.on('connection', ws => {
       if (m.t === 'join') return onJoin(ws, m);
       if (!p) return;
       if (m.t === 'state') {
-        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = m.s.slice(0, 11).map(num); p.room.dirty = true; }
+        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = m.s.slice(0, 11).map(num); p.room.dirty = true; if (p.s[4] >= 0) (p.used || (p.used = []))[p.s[4]] = Date.now(); }
       } else if (m.t === 'leave') {
         removePlayer(p);
       } else if (m.t.startsWith('npc_') || m.t === 'world') {
