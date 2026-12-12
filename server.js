@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================================
-   Human Physics Sandbox - multiplayer server  (Stage 27: NPC synchronisation)
+   Human Physics Sandbox - multiplayer server  (Stage 29: NPC + prop + vehicle synchronisation)
    npm i ws   |   node server.js   (PORT env var is honoured, default 8080)
 
    Players / rooms (unchanged protocol from Stage 26)
@@ -26,6 +26,18 @@
      S->C  {t:'prop_add'|'prop_sync'|'prop_del'|'prop_owner'|'prop_clear'|'prop_fx'}   C->S {t:'prop_claim'|'prop_del'|'prop_hit'|'prop_fx'}
      binary type 2  prop poses [u8 2][u8 0][u16 count] + 24-byte records (id u32, pos f32x3, quat i16x4)
      binary type 1  poses [u8 1][u8 parts][u16 count] + fixed-size records (owner -> server -> others)
+
+   Vehicles (new, Stage 29).  Same model: the client that spawned / is driving a car simulates it, the server keeps the registry.
+     C->S  {t:'veh_adds', list:[{key,type,paint,pos,yaw,meta}]}   register cars this client spawned
+     S->C  {t:'veh_add', list:[{id,key,owner,type,paint,pos,yaw,meta,fx}]}   (everyone, incl. the registrant -> binds by key)
+     S->C  {t:'veh_sync', vehs:[...]}                              full state for a (re)joining client
+     C->S  {t:'veh_meta', id, m:{hp,dd,lt,sr,gl,bk,pc,dr}}        owner only -> relayed + stored (damage state, lights, driver)
+     C->S  {t:'veh_fx', id, k, a}                                   owner only -> relayed; dents ('d') and blood ('s') are stored for late joiners, 'rp' (repair) clears them
+     C->S  {t:'veh_claim', id}  S->C {t:'veh_owner', ids, owner}    climbing into a car makes you its simulator (refused while someone else drives it)
+     C->S  {t:'veh_hit', id, k, ...}                                shots / blasts / repair / flip aimed at a car -> forwarded to its owner
+     C->S  {t:'veh_del', ids}   S->C {t:'veh_del'|'veh_clear'}
+     binary type 3  vehicle poses [u8 3][u8 0][u16 count] + 36-byte records (id u32, pos f32x3, quat i16x4, vel i16x3 cm/s, steer i8, flags u8, rpm u8, gear u8, thr i8, brk u8)
+     {t:'state', s:[x,y,z,yaw,curW,pitch,spd,hp,fl,cr,driving]}   (11th value: 1 while the player sits in a car)
    ===================================================================================== */
 const http = require('http');
 const crypto = require('crypto');
@@ -36,6 +48,10 @@ const MAX_PLAYERS = 8;            // per room
 const GRACE_MS = 30000;           // a dropped player may reconnect for this long
 const NPC_ROOM_CAP = 150;         // NPCs per room
 const NPC_PLAYER_CAP = 100;
+const VEH_ROOM_CAP = 24;         // cars per room
+const VEH_PLAYER_CAP = 8;         // cars per player
+const VEH_FX_CAP = 120;           // stored dents / stains per car (late joiners replay them)
+const VEH_TYPES = ['sedan', 'suv', 'van', 'police', 'sports'];
 const PROP_ROOM_CAP = 700;        // props per room (map props + spawned props)       // NPCs per player
 const SNAP_MS = 66;               // player snapshot broadcast
 const MAX_PAYLOAD = 512 * 1024;
@@ -59,7 +75,7 @@ function newCode() {
   throw new Error('no free room code');
 }
 function makeRoom(pub) {
-  const r = { code: newCode(), pub: !!pub, players: new Map(), npcs: new Map(), nextNpc: 1, props: new Map(), nextProp: 1, gone: new Set(), map: null, dirty: false };
+  const r = { code: newCode(), pub: !!pub, players: new Map(), npcs: new Map(), nextNpc: 1, props: new Map(), nextProp: 1, vehs: new Map(), nextVeh: 1, gone: new Set(), map: null, dirty: false };
   rooms.set(r.code, r);
   return r;
 }
@@ -119,7 +135,34 @@ function handlePropPoses(p, buf) {
   broadcastBin(room, ok.length === count ? buf : Buffer.concat([Buffer.from([2, 0, ok.length & 255, ok.length >> 8]), ...ok]), p);
 }
 
+const VEH_REC = 36;
+function handleVehPoses(p, buf) {
+  const room = p.room;
+  if (!room || buf.length < 4) return;
+  const count = buf.readUInt16LE(2);
+  if (buf.length !== 4 + count * VEH_REC) return;
+  const ok = [];
+  for (let i = 0; i < count; i++) {
+    const o = 4 + i * VEH_REC, q = room.vehs.get(buf.readUInt32LE(o));
+    if (!q || q.owner !== p.id) continue;                    // only the current simulator may move a car
+    q.pose = Buffer.from(buf.subarray(o, o + VEH_REC));
+    ok.push(q.pose);
+  }
+  if (!ok.length) return;
+  broadcastBin(room, ok.length === count ? buf : Buffer.concat([Buffer.from([3, 0, ok.length & 255, ok.length >> 8]), ...ok]), p);
+}
+
 /* ---------------------------------- late joiners ---------------------------------- */
+const vehDesc = q => ({ id: q.id, key: q.key, owner: q.owner, type: q.type, paint: q.paint, pos: q.pos, yaw: q.yaw, meta: q.meta, fx: q.fx });
+function sendVehs(p) {
+  const room = p.room, ws = p.ws;
+  js(ws, { t: 'veh_sync', vehs: [...room.vehs.values()].map(vehDesc) });
+  const poses = [...room.vehs.values()].filter(q => q.pose).map(q => q.pose);
+  for (let i = 0; i < poses.length; i += 200) {
+    const ch = poses.slice(i, i + 200);
+    ws.send(Buffer.concat([Buffer.from([3, 0, ch.length & 255, ch.length >> 8]), ...ch]), { binary: true });
+  }
+}
 const propDesc = q => ({ id: q.id, key: q.key, owner: q.owner, st: q.st, kind: q.kind, args: q.args, seed: q.seed, tp: q.tp, pos: q.pos });
 function sendProps(p) {
   const room = p.room, ws = p.ws;
@@ -142,6 +185,7 @@ function sendNpcState(p) {
     }
   }
   sendProps(p);
+  sendVehs(p);
 }
 
 /* ---------------------------------- players ---------------------------------- */
@@ -169,6 +213,12 @@ function removePlayer(p) {
   removeProps(room, mine.filter(q => !q.st).map(q => q.id));            // props they spawned leave too
   const keep = mine.filter(q => q.st), next = [...room.players.values()].find(x => x.on) || [...room.players.values()][0];
   if (keep.length && next) { keep.forEach(q => { q.owner = next.id; }); broadcast(room, { t: 'prop_owner', ids: keep.map(q => q.id), owner: next.id }); }   // map props stay, someone else simulates them
+  const cars = [...room.vehs.values()].filter(q => q.owner === p.id);        // their cars stay parked: someone else simulates them
+  if (cars.length && next) {
+    cars.forEach(q => { q.owner = next.id; q.meta.dr = null; });
+    broadcast(room, { t: 'veh_owner', ids: cars.map(q => q.id), owner: next.id });
+    cars.forEach(q => broadcast(room, { t: 'veh_meta', id: q.id, m: { dr: null } }));
+  }
   sendList(room);
 }
 function attach(p, ws) {
@@ -275,7 +325,7 @@ function onNpc(p, m) {
       if (typeof m.map !== 'string' || m.map.length > 40) return;
       const changed = room.map !== m.map || m.reset;
       room.map = m.map;
-      if (changed) { room.props.clear(); room.gone.clear(); broadcast(room, { t: 'prop_clear' }, p); }   // a new / reset level: the old props are gone for everybody
+      if (changed) { room.props.clear(); room.gone.clear(); room.vehs.clear(); broadcast(room, { t: 'prop_clear' }, p); broadcast(room, { t: 'veh_clear' }, p); }   // a new / reset level: the old props are gone for everybody
       broadcast(room, { t: 'world', map: m.map, reset: !!m.reset }, p);
       break;
     }
@@ -330,11 +380,83 @@ function onProp(p, m) {
   }
 }
 
+const HEX = /^#[0-9a-fA-F]{6}$/;
+function cleanVehMeta(m) {
+  const o = {};
+  if (!m || typeof m !== 'object') return o;
+  for (const k of ['hp', 'dd', 'lt', 'sr', 'gl', 'bk']) if (typeof m[k] === 'number' && isFinite(m[k])) o[k] = m[k];
+  if (typeof m.pc === 'string' && HEX.test(m.pc)) o.pc = m.pc;
+  if ('dr' in m) o.dr = typeof m.dr === 'string' ? m.dr.slice(0, 12) : null;
+  return o;
+}
+function onVeh(p, m) {
+  const room = p.room;
+  if (!room) return;
+  switch (m.t) {
+    case 'veh_adds': {
+      if (!Array.isArray(m.list)) return;
+      const out = [], mine = [];
+      let n = 0;
+      for (const q of room.vehs.values()) if (q.owner === p.id) n++;
+      for (const d of m.list.slice(0, 12)) {
+        if (!d || typeof d.key !== 'string' || d.key.length > 40 || !VEH_TYPES.includes(d.type)) continue;
+        const dup = [...room.vehs.values()].find(q => q.owner === p.id && q.key === d.key);
+        if (dup) { mine.push(vehDesc(dup)); continue; }              // idempotent: a repeated registration never creates a second car
+        if (room.vehs.size >= VEH_ROOM_CAP || n >= VEH_PLAYER_CAP) { js(p.ws, { t: 'veh_full', key: d.key }); continue; }
+        const q = { id: room.nextVeh++, key: d.key, owner: p.id, type: d.type, paint: typeof d.paint === 'string' && HEX.test(d.paint) ? d.paint : '#b3262d',
+          pos: Array.isArray(d.pos) ? d.pos.slice(0, 3).map(num) : [0, 1, 0], yaw: num(d.yaw), meta: cleanVehMeta(d.meta), fx: [], pose: null };
+        room.vehs.set(q.id, q); n++;
+        out.push(vehDesc(q));
+      }
+      if (out.length) broadcast(room, { t: 'veh_add', list: out });      // everyone, the registrant too (it binds its local car by key)
+      if (mine.length) js(p.ws, { t: 'veh_add', list: mine });
+      break;
+    }
+    case 'veh_del': if (Array.isArray(m.ids)) {
+      const gone = m.ids.slice(0, 50).filter(id => room.vehs.delete(id));
+      if (gone.length) broadcast(room, { t: 'veh_del', ids: gone });
+    } break;
+    case 'veh_claim': {                         // climbing into a car makes you its simulator, unless somebody else is driving it
+      const q = room.vehs.get(m.id);
+      if (!q || q.owner === p.id) return;
+      const o = room.players.get(q.owner);
+      if (q.meta.dr && q.meta.dr === q.owner && o && o.on) { js(p.ws, { t: 'veh_owner', ids: [q.id], owner: q.owner }); return; }
+      q.owner = p.id;
+      broadcast(room, { t: 'veh_owner', ids: [q.id], owner: p.id });
+      break;
+    }
+    case 'veh_meta': {
+      const q = room.vehs.get(m.id);
+      if (!q || q.owner !== p.id) return;
+      const c = cleanVehMeta(m.m);
+      Object.assign(q.meta, c);
+      broadcast(room, { t: 'veh_meta', id: q.id, m: c }, p);
+      break;
+    }
+    case 'veh_fx': {
+      const q = room.vehs.get(m.id);
+      if (!q || q.owner !== p.id || typeof m.k !== 'string' || m.k.length > 4) return;
+      const a = Array.isArray(m.a) ? m.a.slice(0, 8).map(num) : null;
+      if (m.k === 'd' || m.k === 's') { q.fx.push({ k: m.k, a }); if (q.fx.length > VEH_FX_CAP) q.fx.shift(); }
+      else if (m.k === 'rp') q.fx = [];
+      broadcast(room, { t: 'veh_fx', id: q.id, k: m.k, a }, p);
+      break;
+    }
+    case 'veh_hit': {                           // a shot / blast / repair aimed at a car is applied by the car's simulator
+      const q = room.vehs.get(m.id);
+      if (!q || q.owner === p.id) return;
+      const o = room.players.get(q.owner);
+      if (o && o.on) js(o.ws, Object.assign({}, m, { from: p.id }));
+      break;
+    }
+  }
+}
+
 /* ---------------------------------- server ---------------------------------- */
 const server = http.createServer((req, res) => {
   if (req.url === '/stats') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify([...rooms.values()].map(r => ({ code: r.code, players: r.players.size, npcs: r.npcs.size, props: r.props.size, map: r.map }))));
+    return res.end(JSON.stringify([...rooms.values()].map(r => ({ code: r.code, players: r.players.size, npcs: r.npcs.size, props: r.props.size, vehicles: r.vehs.size, map: r.map }))));
   }
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.end('Human Physics Sandbox server OK');
@@ -347,19 +469,21 @@ wss.on('connection', ws => {
   ws.on('message', (data, isBinary) => {
     try {
       const p = ws.player;
-      if (isBinary) { if (p) { if (data[0] === 2) handlePropPoses(p, data); else handlePoses(p, data); } return; }
+      if (isBinary) { if (p) { if (data[0] === 3) handleVehPoses(p, data); else if (data[0] === 2) handlePropPoses(p, data); else handlePoses(p, data); } return; }
       const m = JSON.parse(data.toString());
       if (!m || typeof m.t !== 'string') return;
       if (m.t === 'join') return onJoin(ws, m);
       if (!p) return;
       if (m.t === 'state') {
-        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = m.s.slice(0, 10).map(num); p.room.dirty = true; }
+        if (Array.isArray(m.s) && m.s.length >= 4) { p.s = m.s.slice(0, 11).map(num); p.room.dirty = true; }
       } else if (m.t === 'leave') {
         removePlayer(p);
       } else if (m.t.startsWith('npc_') || m.t === 'world') {
         onNpc(p, m);
       } else if (m.t.startsWith('prop_')) {
         onProp(p, m);
+      } else if (m.t.startsWith('veh_')) {
+        onVeh(p, m);
       }
     } catch (e) { /* malformed message: ignore */ }
   });
