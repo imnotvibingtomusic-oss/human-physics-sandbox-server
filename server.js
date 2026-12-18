@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================================
-   Human Physics Sandbox - multiplayer server  (Stage 29: NPC + prop + vehicle synchronisation)
+   Human Physics Sandbox - multiplayer server  (Stage 29: NPC + prop + vehicle synchronisation; Stage 71: global social API)
    npm i ws   |   node server.js   (PORT env var is honoured, default 8080)
 
    Players / rooms (unchanged protocol from Stage 26)
@@ -44,6 +44,9 @@
            (c:1 = sent during a call; only accepted while both players are in the same ACTIVE call)
      C->S  {t:'ph_call', op:'dial', to:id} | {op:'accept'} | {op:'decline'} | {op:'end'}
      S->C  {t:'ph_call', op:'ring'|'active'|'end'|'fail', ...}   The server owns call state (one call per player) and ends it on disconnect / leave.
+
+   Global social network (Stage 71).  NOT room based: accounts, posts and pictures live in PostgreSQL and are served over plain HTTP under
+   /api/social/* (see the GLOBAL SOCIAL BACKEND section below). Requires the DATABASE_URL environment variable and the "pg" package.
    ===================================================================================== */
 const http = require('http');
 const crypto = require('crypto');
@@ -551,8 +554,314 @@ function onVeh(p, m) {
   }
 }
 
+/* ---------------------------------- GLOBAL SOCIAL BACKEND (Stage 71) ----------------------------------
+   One central account / post / image store for the whole game, independent of rooms. It is served by this same HTTP server under
+   /api/social/*, so every HPS room and every HPS server that talks to this backend sees the same accounts and the same feed.
+   Storage: PostgreSQL (DATABASE_URL). Accounts, sessions, posts AND the image bytes live in the database, because the Render web
+   service's own disk is ephemeral. Nothing social is kept in room / WebSocket state. If DATABASE_URL is missing the API answers 503
+   and multiplayer keeps working exactly as before.
+   Env: DATABASE_URL (required) | DATABASE_SSL=true|false (optional, default: on for remote hosts) | DATABASE_SSL_VERIFY=true (optional)
+        SOCIAL_CORS_ORIGIN (optional, default *) | SOCIAL_MAX_TOTAL_MB (optional, default 700)
+   Endpoints (JSON; authenticated ones need  Authorization: Bearer <session token>):
+     GET    /api/social/status                 -> {ok, ready}
+     POST   /api/social/register {username,password,confirm} -> {token,user}
+     POST   /api/social/login    {username,password}         -> {token,user}
+     POST   /api/social/logout                                -> {ok}
+     GET    /api/social/me                                    -> {user}
+     GET    /api/social/posts?limit=&before=   (public)       -> {posts,hasMore,me}   newest first, `mine` is computed server-side
+     POST   /api/social/posts {caption,image,thumb,clientId} -> {post}               author comes from the session, never the body
+     DELETE /api/social/posts/:id                             -> {ok}                 only the author may delete
+     GET    /api/social/posts/:id/image | /thumb              -> image bytes (public, cacheable)
+   ----------------------------------------------------------------------------------------------------- */
+let PgPool = null;
+try { PgPool = require('pg').Pool; } catch (e) { console.warn('[social] npm package "pg" is not installed - social API disabled'); }
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const SOC = {
+  USER_MIN: 3, USER_MAX: 20, PASS_MIN: 8, PASS_MAX: 128, CAPTION_MAX: 280,
+  IMG_MAX: 1200000, THUMB_MAX: 200000, BODY_MAX: 2400000, DIM_MAX: 4096,
+  SESSION_DAYS: 30, SESSIONS_PER_USER: 8, POSTS_PER_USER: 100, FEED_DEFAULT: 12, FEED_MAX: 30,
+  TOTAL_BYTES: Math.max(50, +process.env.SOCIAL_MAX_TOTAL_MB || 700) * 1048576,
+  CORS: process.env.SOCIAL_CORS_ORIGIN || '*',
+  SCRYPT: { N: 16384, r: 8, p: 1 }
+};
+const RESERVED_NAMES = new Set(['admin', 'administrator', 'moderator', 'mod', 'system', 'support', 'staff', 'root', 'hps', 'anonymous', 'null', 'undefined', 'official']);
+let socDb = null, socReady = false, socRetry = null;
+
+function socDbConfig() {
+  let cs = DATABASE_URL, host = '';
+  try { const u = new URL(DATABASE_URL); host = u.hostname; u.searchParams.delete('sslmode'); cs = u.toString(); } catch (e) {}
+  const env = (process.env.DATABASE_SSL || '').toLowerCase();
+  let ssl;
+  if (['false', '0', 'off', 'no'].includes(env)) ssl = false;
+  else if (['true', '1', 'on', 'yes'].includes(env)) ssl = true;
+  else ssl = !(host === 'localhost' || host === '127.0.0.1' || host === '::1' || (host && !host.includes('.')));   // Render's internal host has no dot
+  return { connectionString: cs, ssl: ssl ? { rejectUnauthorized: process.env.DATABASE_SSL_VERIFY === 'true' } : false, max: 5, idleTimeoutMillis: 30000, connectionTimeoutMillis: 15000 };
+}
+async function socInit() {
+  if (!DATABASE_URL) { console.warn('[social] DATABASE_URL is not set - the global social API is disabled (multiplayer is unaffected)'); return; }
+  if (!PgPool) return;
+  try {
+    if (!socDb) { socDb = new PgPool(socDbConfig()); socDb.on('error', e => console.error('[social] pool error:', e.message)); }
+    await socDb.query(`
+      CREATE TABLE IF NOT EXISTS social_users (
+        id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL, username_lc TEXT NOT NULL UNIQUE,
+        pass_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS social_sessions (
+        token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES social_users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);
+      CREATE INDEX IF NOT EXISTS social_sessions_user ON social_sessions(user_id);
+      CREATE TABLE IF NOT EXISTS social_posts (
+        id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES social_users(id) ON DELETE CASCADE,
+        client_id TEXT, caption TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL, width INT, height INT,
+        image BYTEA NOT NULL, thumb BYTEA NOT NULL, thumb_mime TEXT NOT NULL, bytes INT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE INDEX IF NOT EXISTS social_posts_user ON social_posts(user_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS social_posts_client ON social_posts(user_id, client_id) WHERE client_id IS NOT NULL;`);
+    socReady = true;
+    console.log('[social] database ready');
+  } catch (e) {
+    socReady = false;
+    console.error('[social] database init failed (will retry in 20 s):', e.message);
+    clearTimeout(socRetry); socRetry = setTimeout(socInit, 20000);
+  }
+}
+
+/* ---- passwords (scrypt, per-user random salt, constant-time compare) and sessions (random token, only its SHA-256 is stored) ---- */
+const scryptP = (pw, salt, N, r, p) => new Promise((res, rej) => crypto.scrypt(pw, salt, 64, { N, r, p, maxmem: 96 * 1024 * 1024 }, (e, k) => e ? rej(e) : res(k)));
+async function hashPw(pw) {
+  const { N, r, p } = SOC.SCRYPT, salt = crypto.randomBytes(16), k = await scryptP(pw, salt, N, r, p);
+  return ['scrypt', N, r, p, salt.toString('base64'), k.toString('base64')].join('$');
+}
+async function checkPw(pw, stored) {
+  const [alg, N, r, p, s, h] = String(stored).split('$');
+  if (alg !== 'scrypt' || !s || !h) return false;
+  const want = Buffer.from(h, 'base64'), got = await scryptP(pw, Buffer.from(s, 'base64'), +N, +r, +p);
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+let dummyHash = null;                       // checked when the username does not exist, so timing does not reveal which usernames exist
+const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
+async function newSession(uid) {
+  const tok = crypto.randomBytes(32).toString('base64url');
+  await socDb.query("INSERT INTO social_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now() + ($3::int * interval '1 day'))", [sha256(tok), uid, SOC.SESSION_DAYS]);
+  await socDb.query('DELETE FROM social_sessions WHERE user_id=$1 AND (expires_at<now() OR token_hash NOT IN (SELECT token_hash FROM social_sessions WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2))', [uid, SOC.SESSIONS_PER_USER]);
+  return tok;
+}
+async function authUser(req) {
+  const m = /^Bearer ([A-Za-z0-9_-]{40,64})$/.exec(req.headers.authorization || '');
+  if (!m) return null;
+  const r = await socDb.query('SELECT u.id, u.username FROM social_sessions s JOIN social_users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now()', [sha256(m[1])]);
+  return r.rows[0] ? { id: Number(r.rows[0].id), username: r.rows[0].username, token: m[1] } : null;
+}
+
+/* ---- small in-memory rate limiter (per instance) ---- */
+const rlMap = new Map();
+function rlHit(key, windowMs) { const now = Date.now(); let a = rlMap.get(key); if (!a || now > a.reset) { a = { n: 0, reset: now + windowMs }; rlMap.set(key, a); } return ++a.n; }
+function rlCount(key) { const a = rlMap.get(key); return a && Date.now() <= a.reset ? a.n : 0; }
+setInterval(() => { const now = Date.now(); for (const [k, v] of rlMap) if (now > v.reset) rlMap.delete(k); }, 60000).unref();
+setInterval(() => { if (socReady) socDb.query('DELETE FROM social_sessions WHERE expires_at<now()').catch(() => {}); }, 3600000).unref();
+const clientIp = req => { const xf = req.headers['x-forwarded-for']; return (typeof xf === 'string' && xf.split(',')[0].trim()) || (req.socket && req.socket.remoteAddress) || '?'; };
+
+/* ---- http helpers ---- */
+class HttpErr extends Error { constructor(status, msg, code) { super(msg); this.status = status; this.code = code; } }
+function socHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', SOC.CORS); res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS'); res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400'); res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+function sendJson(res, status, obj) { const b = Buffer.from(JSON.stringify(obj)); res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': b.length }); res.end(b); }
+function readBody(req, max) {
+  return new Promise((resolve, reject) => {
+    const len = +req.headers['content-length'];
+    if (len > max) { req.resume(); return reject(new HttpErr(413, 'That upload is too large.')); }
+    let n = 0; const ch = [];
+    req.on('data', c => { n += c.length; if (n > max) { reject(new HttpErr(413, 'That upload is too large.')); req.destroy(); return; } ch.push(c); });
+    req.on('end', () => resolve(Buffer.concat(ch)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req, max) {
+  const raw = await readBody(req, max);
+  try { const o = JSON.parse(raw.toString('utf8')); if (o && typeof o === 'object' && !Array.isArray(o)) return o; } catch (e) {}
+  throw new HttpErr(400, 'Invalid request.');
+}
+
+/* ---- validation ---- */
+function checkUsername(u) {
+  if (typeof u !== 'string') return 'Enter a username.';
+  if (u.length < SOC.USER_MIN || u.length > SOC.USER_MAX) return 'Username must be ' + SOC.USER_MIN + '-' + SOC.USER_MAX + ' characters.';
+  if (!/^[A-Za-z0-9_]+$/.test(u)) return 'Use only letters, numbers and underscores.';
+  if (!/[A-Za-z0-9]/.test(u)) return 'Username needs at least one letter or number.';
+  if (RESERVED_NAMES.has(u.toLowerCase())) return 'That username is not available.';
+  return '';
+}
+function checkPassword(p, u) {
+  if (typeof p !== 'string') return 'Enter a password.';
+  if (p.length < SOC.PASS_MIN) return 'Password must be at least ' + SOC.PASS_MIN + ' characters.';
+  if (p.length > SOC.PASS_MAX) return 'Password must be at most ' + SOC.PASS_MAX + ' characters.';
+  if (u && p.toLowerCase() === u.toLowerCase()) return 'Password cannot be the same as the username.';
+  return '';
+}
+const cleanCaption = c => (typeof c === 'string' ? c : '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, SOC.CAPTION_MAX);
+function decodeB64(s, max) {
+  if (typeof s !== 'string' || !s.length) return null;
+  const i = s.startsWith('data:') ? s.indexOf(',') : -1; if (i >= 0) s = s.slice(i + 1);
+  if (s.length > Math.ceil(max * 4 / 3) + 8 || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+  const b = Buffer.from(s, 'base64');
+  return b.length && b.length <= max ? b : null;
+}
+/* Image validation by signature (the client-supplied type is ignored): JPEG / PNG / WebP, structure sanity, dimension limit. */
+function sniffImage(b) {
+  if (!b || b.length < 32) return null;
+  const D = SOC.DIM_MAX;
+  if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) {
+    let e = b.length; while (e > 2 && b[e - 1] === 0) e--;
+    if (!(b[e - 2] === 0xFF && b[e - 1] === 0xD9)) return null;
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xFF) return null;
+      const m = b[i + 1];
+      if (m === 0xFF) { i++; continue; }
+      if (m === 0xD8 || m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+      if (m === 0xD9 || m === 0xDA) return null;                       // image data before any frame header
+      const len = b.readUInt16BE(i + 2);
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+        const h = b.readUInt16BE(i + 5), w = b.readUInt16BE(i + 7);
+        return w && h && w <= D && h <= D ? { mime: 'image/jpeg', w, h } : null;
+      }
+      i += 2 + len;
+    }
+    return null;
+  }
+  if (b.readUInt32BE(0) === 0x89504E47 && b.readUInt32BE(4) === 0x0D0A1A0A) {
+    if (b.toString('latin1', 12, 16) !== 'IHDR' || b.toString('latin1', b.length - 8, b.length - 4) !== 'IEND') return null;
+    const w = b.readUInt32BE(16), h = b.readUInt32BE(20);
+    return w && h && w <= D && h <= D ? { mime: 'image/png', w, h } : null;
+  }
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' && b.readUInt32LE(4) + 8 === b.length) {
+    const t = b.toString('latin1', 12, 16);
+    if (t === 'VP8X') { const w = 1 + b.readUIntLE(24, 3), h = 1 + b.readUIntLE(27, 3); return w <= D && h <= D ? { mime: 'image/webp', w, h } : null; }
+    return t === 'VP8 ' || t === 'VP8L' ? { mime: 'image/webp', w: null, h: null } : null;
+  }
+  return null;
+}
+const postJson = (r, me) => ({
+  id: Number(r.id), uid: Number(r.user_id), user: r.username, caption: r.caption, t: new Date(r.created_at).getTime(),
+  w: r.width, h: r.height, mine: me != null && Number(r.user_id) === me, image: '/api/social/posts/' + r.id + '/image', thumb: '/api/social/posts/' + r.id + '/thumb'
+});
+const POST_COLS = 'p.id, p.user_id, u.username, p.caption, p.width, p.height, p.created_at';
+
+/* ---- handlers ---- */
+async function socRegister(req, res) {
+  const ip = clientIp(req);
+  if (rlHit('reg:' + ip, 3600000) > 6) throw new HttpErr(429, 'Too many accounts created from this connection. Try again later.');
+  const b = await readJson(req, 4096), u = typeof b.username === 'string' ? b.username.trim() : b.username;
+  let err = checkUsername(u) || checkPassword(b.password, u);
+  if (!err && b.confirm !== undefined && b.confirm !== b.password) err = 'The passwords do not match.';
+  if (err) throw new HttpErr(400, err);
+  const hash = await hashPw(b.password);
+  let row;
+  try { row = (await socDb.query('INSERT INTO social_users(username,username_lc,pass_hash) VALUES($1,$2,$3) RETURNING id, username', [u, u.toLowerCase(), hash])).rows[0]; }
+  catch (e) { if (e.code === '23505') throw new HttpErr(409, 'That username is already taken.'); throw e; }
+  const token = await newSession(row.id);
+  sendJson(res, 201, { token, user: { id: Number(row.id), username: row.username } });
+}
+async function socLogin(req, res) {
+  const ip = clientIp(req);
+  if (rlHit('login:' + ip, 600000) > 40) throw new HttpErr(429, 'Too many login attempts. Wait a few minutes and try again.');
+  const b = await readJson(req, 4096), u = typeof b.username === 'string' ? b.username.trim() : '', pw = typeof b.password === 'string' ? b.password : '';
+  if (!u || !pw || u.length > 64 || pw.length > SOC.PASS_MAX) throw new HttpErr(400, 'Enter your username and password.');
+  const failKey = 'fail:' + u.toLowerCase();
+  if (rlCount(failKey) >= 8) throw new HttpErr(429, 'Too many failed attempts for this account. Wait a few minutes and try again.');
+  const row = (await socDb.query('SELECT id, username, pass_hash FROM social_users WHERE username_lc=$1', [u.toLowerCase()])).rows[0];
+  if (!row && !dummyHash) dummyHash = await hashPw('dummy-password-for-timing');
+  const ok = await checkPw(pw, row ? row.pass_hash : dummyHash);
+  if (!row || !ok) { rlHit(failKey, 600000); throw new HttpErr(401, 'Incorrect username or password.'); }
+  const token = await newSession(row.id);
+  sendJson(res, 200, { token, user: { id: Number(row.id), username: row.username } });
+}
+async function socFeed(req, res, url) {
+  const me = await authUser(req);
+  let limit = parseInt(url.searchParams.get('limit'), 10); if (!(limit > 0)) limit = SOC.FEED_DEFAULT; limit = Math.min(limit, SOC.FEED_MAX);
+  const bs = url.searchParams.get('before'), before = bs && /^\d{1,15}$/.test(bs) ? bs : null;
+  const r = await socDb.query('SELECT ' + POST_COLS + ' FROM social_posts p JOIN social_users u ON u.id=p.user_id WHERE ($1::bigint IS NULL OR p.id < $1::bigint) ORDER BY p.id DESC LIMIT $2', [before, limit + 1]);
+  const rows = r.rows.slice(0, limit);
+  sendJson(res, 200, { posts: rows.map(x => postJson(x, me && me.id)), hasMore: r.rows.length > limit, me: me ? { id: me.id, username: me.username } : null });
+}
+async function socCreatePost(req, res, me) {
+  const b = await readJson(req, SOC.BODY_MAX);
+  const caption = cleanCaption(b.caption), img = decodeB64(b.image, SOC.IMG_MAX), th = decodeB64(b.thumb, SOC.THUMB_MAX);
+  if (!img || !th) throw new HttpErr(400, 'The picture is missing or too large.');
+  const vi = sniffImage(img), vt = sniffImage(th);
+  if (!vi || !vt) throw new HttpErr(415, 'Only valid JPEG, PNG or WebP pictures can be posted.');
+  const cid = typeof b.clientId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(b.clientId) ? b.clientId : null;
+  const fetchOne = async id => (await socDb.query('SELECT ' + POST_COLS + ' FROM social_posts p JOIN social_users u ON u.id=p.user_id WHERE p.id=$1', [id])).rows[0];
+  if (cid) {                                                           // a retry of the same upload (double click / flaky network) returns the existing post
+    const d = (await socDb.query('SELECT id FROM social_posts WHERE user_id=$1 AND client_id=$2', [me.id, cid])).rows[0];
+    if (d) return sendJson(res, 200, { post: postJson(await fetchOne(d.id), me.id), duplicate: true });
+  }
+  if (rlHit('post:' + me.id, 600000) > 8) throw new HttpErr(429, 'You are posting too fast. Wait a few minutes.');
+  const cnt = (await socDb.query('SELECT count(*)::int AS n, coalesce((SELECT sum(bytes) FROM social_posts),0)::bigint AS total FROM social_posts WHERE user_id=$1', [me.id])).rows[0];
+  if (cnt.n >= SOC.POSTS_PER_USER) throw new HttpErr(403, 'You have reached the limit of ' + SOC.POSTS_PER_USER + ' posts. Delete an old post first.');
+  if (Number(cnt.total) + img.length + th.length > SOC.TOTAL_BYTES) throw new HttpErr(507, 'The social network storage is full right now.');
+  let id;
+  try {
+    id = (await socDb.query('INSERT INTO social_posts(user_id,client_id,caption,mime,width,height,image,thumb,thumb_mime,bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id',
+      [me.id, cid, caption, vi.mime, vi.w, vi.h, img, th, vt.mime, img.length + th.length])).rows[0].id;
+  } catch (e) {
+    if (e.code === '23505' && cid) { const d = (await socDb.query('SELECT id FROM social_posts WHERE user_id=$1 AND client_id=$2', [me.id, cid])).rows[0]; if (d) id = d.id; }
+    if (!id) throw e;
+  }
+  sendJson(res, 201, { post: postJson(await fetchOne(id), me.id) });
+}
+async function socDeletePost(res, me, id) {
+  const r = await socDb.query('DELETE FROM social_posts WHERE id=$1 AND user_id=$2 RETURNING id', [id, me.id]);
+  if (r.rowCount) return sendJson(res, 200, { ok: true });
+  const ex = await socDb.query('SELECT 1 FROM social_posts WHERE id=$1', [id]);
+  throw ex.rowCount ? new HttpErr(403, 'You can only delete your own posts.') : new HttpErr(404, 'That post no longer exists.');
+}
+async function socImage(res, id, thumb) {
+  const r = (await socDb.query(thumb ? 'SELECT thumb AS data, thumb_mime AS mime FROM social_posts WHERE id=$1' : 'SELECT image AS data, mime FROM social_posts WHERE id=$1', [id])).rows[0];
+  if (!r) throw new HttpErr(404, 'Not found.');
+  res.writeHead(200, { 'content-type': r.mime, 'content-length': r.data.length, 'cache-control': 'public, max-age=31536000, immutable', 'content-security-policy': "default-src 'none'" });
+  res.end(r.data);
+}
+async function socRoute(req, res, url) {
+  const parts = url.pathname.replace(/\/+$/, '').split('/').slice(3), seg = parts[0] || '', m = req.method;
+  const ip = clientIp(req);
+  if (rlHit('g:' + ip, 60000) > (seg === 'posts' && parts[2] ? 600 : 240)) throw new HttpErr(429, 'Too many requests. Slow down.');
+  if (seg === 'status' && m === 'GET') return sendJson(res, 200, { ok: true, ready: socReady, configured: !!DATABASE_URL && !!PgPool });
+  if (!socReady) throw new HttpErr(503, 'The social network is unavailable right now.', 'unavailable');
+  if (seg === 'register' && m === 'POST') return socRegister(req, res);
+  if (seg === 'login' && m === 'POST') return socLogin(req, res);
+  if (seg === 'posts' && m === 'GET' && parts.length === 1) return socFeed(req, res, url);
+  if (seg === 'posts' && m === 'GET' && parts.length === 3 && /^\d{1,15}$/.test(parts[1]) && (parts[2] === 'image' || parts[2] === 'thumb')) return socImage(res, parts[1], parts[2] === 'thumb');
+  const me = await authUser(req);                                       // everything below needs a valid session
+  if (!me) throw new HttpErr(401, 'Please log in again.', 'auth');
+  if (seg === 'me' && m === 'GET') return sendJson(res, 200, { user: { id: me.id, username: me.username } });
+  if (seg === 'logout' && m === 'POST') { await socDb.query('DELETE FROM social_sessions WHERE token_hash=$1', [sha256(me.token)]); return sendJson(res, 200, { ok: true }); }
+  if (seg === 'posts' && m === 'POST' && parts.length === 1) return socCreatePost(req, res, me);
+  if (seg === 'posts' && m === 'DELETE' && parts.length === 2 && /^\d{1,15}$/.test(parts[1])) return socDeletePost(res, me, parts[1]);
+  throw new HttpErr(404, 'Not found.');
+}
+/* returns true when the request belongs to the social API (the caller then returns) */
+function socialHttp(req, res) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (e) { return false; }
+  if (!url.pathname.startsWith('/api/social')) return false;
+  socHeaders(res);
+  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true; }
+  socRoute(req, res, url).catch(e => {
+    if (res.headersSent) { try { res.end(); } catch (x) {} return; }
+    if (e instanceof HttpErr) return sendJson(res, e.status, { error: e.message, code: e.code });
+    console.error('[social]', e && e.message);
+    sendJson(res, 500, { error: 'Something went wrong on the server.' });
+  });
+  return true;
+}
+
 /* ---------------------------------- server ---------------------------------- */
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith('/api/social') && socialHttp(req, res)) return;   // Stage 71: global social API (separate from rooms)
   if (req.url === '/stats') {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify([...rooms.values()].map(r => ({ code: r.code, players: r.players.size, npcs: r.npcs.size, props: r.props.size, vehicles: r.vehs.size, map: r.map }))));
@@ -610,4 +919,5 @@ setInterval(() => {                       // drop half-open sockets, keep proxie
   }
 }, 25000);
 
+socInit();                                  // Stage 71: connect to the social database (never blocks or breaks multiplayer)
 server.listen(PORT, () => console.log('Human Physics Sandbox server listening on :' + PORT));
