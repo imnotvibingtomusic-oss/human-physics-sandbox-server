@@ -38,6 +38,12 @@
      C->S  {t:'veh_del', ids}   S->C {t:'veh_del'|'veh_clear'}
      binary type 3  vehicle poses [u8 3][u8 0][u16 count] + 36-byte records (id u32, pos f32x3, quat i16x4, vel i16x3 cm/s, steer i8, flags u8, rpm u8, gear u8, thr i8, brk u8)
      {t:'state', s:[x,y,z,yaw,curW,pitch,spd,hp,fl,cr,driving]}   (11th value: 1 while the player sits in a car)
+
+   Smartphone (Stage 69).  Player-to-player text messages and text-only call sessions, relayed inside the room.
+     C->S  {t:'ph_msg', to:id, text, cid, c}      S->to {t:'ph_msg', from, name, text, ts, c}     S->sender {t:'ph_ok', cid, ts} | {t:'ph_fail', cid, why}
+           (c:1 = sent during a call; only accepted while both players are in the same ACTIVE call)
+     C->S  {t:'ph_call', op:'dial', to:id} | {op:'accept'} | {op:'decline'} | {op:'end'}
+     S->C  {t:'ph_call', op:'ring'|'active'|'end'|'fail', ...}   The server owns call state (one call per player) and ends it on disconnect / leave.
    ===================================================================================== */
 const http = require('http');
 const crypto = require('crypto');
@@ -55,6 +61,9 @@ const VEH_TYPES = ['sedan', 'suv', 'van', 'police', 'sports'];
 const PROP_ROOM_CAP = 700;        // props per room (map props + spawned props)       // NPCs per player
 const SNAP_MS = 66;               // player snapshot broadcast
 const MAX_PAYLOAD = 512 * 1024;
+const PH_TEXT = 200;              // phone message length
+const PH_RING_MS = 30000;         // an unanswered call stops ringing after this long
+const PH_RATE = [8, 5000];        // max 8 phone messages per 5 s per player
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const rooms = new Map();          // code -> room
@@ -212,6 +221,69 @@ function sendNpcState(p) {
   sendVehs(p);
 }
 
+
+/* ---------------------------------- Stage 69: smartphone (messages + text calls) ---------------------------------- */
+const phText = t => (typeof t === 'string' ? t.replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, PH_TEXT) : '');
+function phClearCall(p) { if (p.call) { clearTimeout(p.call.timer); p.call = null; } }
+function phEnd(p, why) {              // ends p's call (if any) and tells the other side
+  const c = p.call;
+  if (!c) return;
+  const o = p.room && p.room.players.get(c.with);
+  phClearCall(p);
+  if (o && o.call && o.call.with === p.id) { phClearCall(o); if (o.on) js(o.ws, { t: 'ph_call', op: 'end', why, with: p.id }); }
+}
+function onPhone(p, m) {
+  const room = p.room;
+  if (!room) return;
+  if (m.t === 'ph_msg') {
+    const to = room.players.get(m.to), cid = typeof m.cid === 'number' ? m.cid : 0;
+    const fail = why => js(p.ws, { t: 'ph_fail', cid, to: m.to, why });
+    const text = phText(m.text);
+    if (!text) return fail('empty');
+    if (!to || to === p) return fail('gone');
+    if (!to.on) return fail('offline');
+    const now = Date.now();
+    if (!p.phWin || now - p.phWin.at >= PH_RATE[1]) p.phWin = { at: now, n: 0 };
+    if (++p.phWin.n > PH_RATE[0]) return fail('slow');
+    if (m.c && !(p.call && p.call.st === 'active' && p.call.with === to.id)) return fail('nocall');
+    js(to.ws, { t: 'ph_msg', from: p.id, name: p.name, text, ts: now, c: m.c ? 1 : 0 });
+    js(p.ws, { t: 'ph_ok', cid, ts: now });
+    return;
+  }
+  if (m.t !== 'ph_call') return;
+  switch (m.op) {
+    case 'dial': {
+      const to = room.players.get(m.to);
+      if (!to || to === p) return js(p.ws, { t: 'ph_call', op: 'fail', why: 'gone' });
+      if (!to.on) return js(p.ws, { t: 'ph_call', op: 'fail', why: 'offline' });
+      if (p.call || to.call) return js(p.ws, { t: 'ph_call', op: 'fail', why: 'busy' });
+      p.call = { with: to.id, st: 'out', timer: null };
+      to.call = { with: p.id, st: 'in', timer: null };
+      p.call.timer = setTimeout(() => {          // nobody picked up
+        if (!p.call || p.call.st !== 'out') return;
+        const t2 = room.players.get(to.id);
+        phClearCall(p); if (t2) phClearCall(t2);
+        js(p.ws, { t: 'ph_call', op: 'end', why: 'noanswer', with: to.id });
+        if (t2 && t2.on) js(t2.ws, { t: 'ph_call', op: 'end', why: 'missed', with: p.id });
+      }, PH_RING_MS);
+      js(to.ws, { t: 'ph_call', op: 'ring', from: p.id, name: p.name });
+      break;
+    }
+    case 'accept': {
+      if (!p.call || p.call.st !== 'in') return;
+      const o = room.players.get(p.call.with);
+      if (!o || !o.call || o.call.with !== p.id || !o.on) { phClearCall(p); return js(p.ws, { t: 'ph_call', op: 'end', why: 'dropped', with: p.call ? p.call.with : null }); }
+      clearTimeout(o.call.timer);
+      p.call.st = o.call.st = 'active';
+      js(o.ws, { t: 'ph_call', op: 'active', with: p.id });
+      js(p.ws, { t: 'ph_call', op: 'active', with: o.id });
+      break;
+    }
+    case 'decline': if (p.call && p.call.st === 'in') phEnd(p, 'declined'); break;
+    case 'end': phEnd(p, p.call && p.call.st === 'active' ? 'ended' : 'cancelled'); break;
+  }
+}
+
 /* ---------------------------------- players ---------------------------------- */
 function removeNpcs(room, ids) {
   const gone = [];
@@ -228,6 +300,7 @@ function removePlayer(p) {
   tokens.delete(p.token);
   const room = p.room;
   if (!room) return;
+  phEnd(p, 'dropped');
   p.room = null;
   room.players.delete(p.id);
   if (p.ws) { p.ws.player = null; }
@@ -287,6 +360,7 @@ function onClose(ws) {
   const p = ws.player;
   if (!p || p.ws !== ws) return;
   p.ws = null; p.on = false;
+  phEnd(p, 'dropped');                    // a call never survives a dropped connection
   if (p.room) {
     sendList(p.room);
     p.grace = setTimeout(() => removePlayer(p), GRACE_MS);
@@ -507,6 +581,8 @@ wss.on('connection', ws => {
         onNpc(p, m);
       } else if (m.t.startsWith('prop_')) {
         onProp(p, m);
+      } else if (m.t.startsWith('ph_')) {
+        onPhone(p, m);
       } else if (m.t.startsWith('veh_')) {
         onVeh(p, m);
       }
