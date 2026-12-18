@@ -1,1 +1,1 @@
-{"name":"hps-server","private":true,"scripts":{"start":"node server.js"},"engines":{"node":">=18"},"dependencies":{"ws":"^8.18.0"}}
+{"name":"hps-server","private":true,"scripts":{"start":"node server.js"},"engines":{"node":">=18"},"dependencies":{"pg":"^8.13.0","ws":"^8.18.0"}}
